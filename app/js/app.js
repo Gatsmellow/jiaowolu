@@ -3244,6 +3244,38 @@ function aliasKeyOf(rawName, docType) {
       });
     }
 
+    /* 把多页竖着拼成一张图：一句话任务只调一次模型，给多页就得多图合一。 */
+    var TASK_PDF_PAGES = 3;
+    function stackPages(shots) {
+      return Promise.all(shots.map(function (s) {
+        return new Promise(function (resolve, reject) {
+          var img = new Image();
+          img.onload = function () { resolve({ img: img, w: img.naturalWidth, h: img.naturalHeight }); };
+          img.onerror = function () { reject(new Error('页面图片解码失败')); };
+          img.src = s.dataUrl;
+        });
+      })).then(function (loaded) {
+        var pad = 12;
+        var gap = 14;
+        var width = Math.max.apply(null, loaded.map(function (x) { return x.w; }));
+        var height = loaded.reduce(function (sum, x) { return sum + x.h; }, 0) + gap * (loaded.length - 1) + pad * 2;
+        var scale = Math.min(1, 4000 / height);      // 太高就等比缩，避免个别模型拒超大图
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.round((width + pad * 2) * scale);
+        canvas.height = Math.round(height * scale);
+        var ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.scale(scale, scale);
+        var y = pad;
+        loaded.forEach(function (x) {
+          ctx.drawImage(x.img, pad, y, x.w, x.h);
+          y += x.h + gap;
+        });
+        return canvas.toDataURL('image/jpeg', 0.82);
+      });
+    }
+
     async function attachTaskFile(file) {
       if (!file) return;
       try {
@@ -3254,8 +3286,17 @@ function aliasKeyOf(rawName, docType) {
         if (/pdf/i.test(file.type) || /\.pdf$/i.test(file.name)) {
           if (!window.PdfTools) throw new Error('当前页面没有加载 PDF 模块');
           var pdf = await window.PdfTools.openPdf(file);
-          var first = await window.PdfTools.renderPage(pdf, 1, { dpi: 130, maxEdge: 1400 });
-          setTaskImage(first.dataUrl, file.name + '（第 1 页）');
+          // 一句话任务只需要看清"这是什么单据、大概有哪些项目"，
+          // 所以把前几页竖向拼成一张图一起给模型，而不是只看第 1 页。
+          var totalPages = pdf.numPages;
+          var want = Math.min(totalPages, TASK_PDF_PAGES);
+          var shots = [];
+          for (var i = 1; i <= want; i++) {
+            shots.push(await window.PdfTools.renderPage(pdf, i, { dpi: 120, maxEdge: 1300 }));
+          }
+          await pdf.destroy();
+          var stitched = await stackPages(shots);
+          setTaskImage(stitched, file.name + (totalPages > want ? '（前 ' + want + ' 页）' : '（' + want + ' 页）'));
           return;
         }
         toast('只支持图片或 PDF。', 'err');
