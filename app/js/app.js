@@ -25,6 +25,7 @@ var PLACEHOLDER_VALUES = /^(—+|－+|-{1,3}|\/|／|未做|未检测|未测|未�
 var ALIAS_MAX = 50;
 var ALIAS_JUNK = /^(?:[—－\-/／]+|\d+(?:\.\d+)?|[^\u4e00-\u9fa5A-Za-z0-9]+|无|未见|未做|未检测|未测|未查)$/;
 var aliasIgnored = new Set();   // 只在本页会话内有效，刷新即恢复
+var aliasShowAll = false;       // 词库学习：是否展开"库里没有这一项"的那些名字
 var aliasRows = [];             // 当前渲染的建议列表，供点击时按下标取用
 
 function cleanRawName(value) {
@@ -2320,7 +2321,7 @@ function aliasKeyOf(rawName, docType) {
     });
     return Object.keys(map).map(function (k) {
       var x = map[k];
-      return { key: x.key, rawName: x.rawName, docType: x.docType, pages: x.pages };
+      return { key: x.key, rawName: x.rawName, docType: x.docType, pages: x.pages, near: aliasNear(x.rawName) };
     }).filter(function (x) {
       if (aliasIgnored.has(x.key)) return false;
       var m = window.IndicatorLib.match(x.rawName, '', '');
@@ -2330,20 +2331,51 @@ function aliasKeyOf(rawName, docType) {
     });
   }
 
-  function aliasRowsHtml(rows) {
+  /* 这个名字像不像库里已有的某一项：按最长公共汉字片段（≥2 字）判断。
+   * 只用来给个提示，不自动建立对应关系——像"平均血红蛋白浓度"含"血红蛋白"，可以先看 HGB。 */
+  function aliasNear(rawName) {
+    var s = String(rawName || '');
+    if (!s) return null;
+    var best = null;
+    var bestLen = 0;
+    window.Library.indicators().forEach(function (ind) {
+      var pool = [ind.name].concat(ind.aliases || []);
+      pool.forEach(function (cand) {
+        var c = String(cand || '');
+        if (c.length < 2) return;
+        for (var len = Math.min(c.length, s.length); len >= 2; len--) {
+          for (var i = 0; i + len <= c.length; i++) {
+            if (s.indexOf(c.substr(i, len)) >= 0 && len > bestLen) {
+              bestLen = len;
+              best = { id: ind.id, name: ind.name, len: len };
+            }
+          }
+        }
+      });
+    });
+    return best;
+  }
+
+  function aliasRowsHtml(rows, withNear, offset) {
     var inds = window.Library.indicators();
+    var base = offset || 0;
     return rows.map(function (s, i) {
+      var idx = base + i;
       var opts = '<option value="">请选择已有指标</option>' + inds.map(function (x) {
         return '<option value="' + esc(x.id) + '">' + esc(x.name) + '（' + esc(x.id) + '）</option>';
       }).join('');
+      var nearCell = withNear
+        ? '<td class="alias-near">' + (s.near ? esc(s.near.name) + '（' + esc(s.near.id) + '）' : '') + '</td>'
+        : '';
       return '<tr>' +
         '<td>' + esc(s.rawName) + '</td>' +
         '<td>' + esc(s.docType || '其他') + '</td>' +
         '<td class="mono">' + s.pages + ' 页</td>' +
-        '<td><select class="alias-sel" id="alias-sel-' + i + '">' + opts + '</select></td>' +
+        nearCell +
+        '<td><select class="alias-sel" id="alias-sel-' + idx + '">' + opts + '</select></td>' +
         '<td class="row-act">' +
-          '<button class="link tiny" data-act="alias-save" data-idx="' + i + '">记住对应关系</button>' +
-          '<button class="link tiny danger" data-act="alias-ignore" data-idx="' + i + '">忽略</button>' +
+          '<button class="link tiny" data-act="alias-save" data-idx="' + idx + '">记住对应关系</button>' +
+          '<button class="link tiny danger" data-act="alias-ignore" data-idx="' + idx + '">忽略</button>' +
         '</td></tr>';
     }).join('');
   }
@@ -2580,13 +2612,35 @@ function aliasKeyOf(rawName, docType) {
       '</div>';
 
     if (libTab === 'alias') {
+      var nearRows = suggestions.filter(function (x) { return x.near; });
+      var farRows = suggestions.filter(function (x) { return !x.near; });
+      var shown = nearRows.concat(aliasShowAll ? farRows : []);
+      aliasRows = shown;
       html += '<p class="alias-note">这里只列出模型读到、但未能对应本地指标的名称。是否建立对应关系由你确认。</p>' +
-        '<p class="alias-note subtle">学习后影响后续识别；已有结果不会自动改写，需要时请手动重新识别。</p>' +
-        (suggestions.length
-          ? '<div class="pane-scroll"><table class="mini-grid alias-grid"><thead><tr>' +
+        '<p class="alias-note subtle">学习后影响后续识别；已有结果不会自动改写，需要时请手动重新识别。</p>';
+      if (!suggestions.length) {
+        html += '<p class="alias-empty">暂时没有待确认的陌生名称。</p>';
+      } else {
+        if (nearRows.length) {
+          html += '<p class="alias-note">下面这些名字和库里某一项很像，先看是不是同一样东西。</p>' +
+            '<div class="pane-scroll"><table class="mini-grid alias-grid"><thead><tr>' +
+              '<th>原始名称</th><th>文书类型</th><th>出现于</th><th>可能对应</th><th>对应指标</th><th></th>' +
+            '</tr></thead><tbody>' + aliasRowsHtml(nearRows, true) + '</tbody></table></div>';
+        } else {
+          html += '<p class="alias-note subtle">没有和库里相近的名字。</p>';
+        }
+        if (farRows.length) {
+          html += '<p class="alias-note subtle">' +
+            '另有 ' + farRows.length + ' 条是库里没有的项目（如嗜碱性粒细胞、红细胞分布宽度这类）。' +
+            '<button class="link tiny" data-act="alias-more">' + (aliasShowAll ? '收起' : '展开看看') + '</button>' +
+            '</p>';
+          if (aliasShowAll) {
+            html += '<div class="pane-scroll"><table class="mini-grid alias-grid"><thead><tr>' +
               '<th>原始名称</th><th>文书类型</th><th>出现于</th><th>对应指标</th><th></th>' +
-            '</tr></thead><tbody>' + aliasRowsHtml(suggestions) + '</tbody></table></div>'
-          : '<p class="alias-empty">暂时没有待确认的陌生名称。</p>');
+            '</tr></thead><tbody>' + aliasRowsHtml(farRows, false, nearRows.length) + '</tbody></table></div>';
+          }
+        }
+      }
     } else if (libTab === 'ind') {
       html += (libForm && libForm.kind === 'ind' ? indicatorForm() : '') +
         '<input id="ind-search" class="pick-search" placeholder="搜索代号、名称或同义词…">' +
@@ -2692,6 +2746,11 @@ function aliasKeyOf(rawName, docType) {
           return;
         }
         saveAlias(ai, sel.value);
+        return;
+      }
+      if (act === 'alias-more') {
+        aliasShowAll = !aliasShowAll;
+        renderLibrary();
         return;
       }
       if (act === 'alias-ignore') {
