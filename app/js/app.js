@@ -60,6 +60,19 @@ function aliasKeyOf(rawName, docType) {
     });
     return map;
   }
+  /* 这一次真正用得上的文书类型：只看当前勾选的页面。
+   * 用户切到「常规页面组」时，"重新识别"里就不该再出现病理、FISH、骨髓流式这些专项类型；
+   * 「其他」始终保留（判不出来的文书总得有个落点）。 */
+  function activeTypes() {
+    var sel = loadSelected().ids;
+    var used = {};
+    window.Library.pages().forEach(function (p) {
+      if (sel.indexOf(p.id) >= 0 && p.docType) used[p.docType] = 1;
+    });
+    var list = docTypeList().filter(function (t) { return used[t]; });
+    if (list.indexOf('其他') < 0) list.push('其他');
+    return list.length ? list : docTypeList();
+  }
   /* 页眉字段：每一份单据的抬头都可能印着，跟文书类型无关 */
   // 页眉/身份类字段：只从"病案首页"取，别的文书一律不抄（省 token，也免掉"男/男性"这种噪音）
   var HEADER_IDS = ['NAME', 'SEX', 'AGE', 'VISITAGE', 'ADMNO', 'VISITDATE', 'HOSP'];
@@ -2101,7 +2114,10 @@ function aliasKeyOf(rawName, docType) {
   }
 
   function reportDetail(a) {
-    var opts = docTypeList().map(function (type) {
+    // 选项只列"当前这批规则用得上的类型"，再补上这份报告自己的类型（否则改过一次就回不去了）
+    var types = activeTypes();
+    if (a.docType && types.indexOf(a.docType) < 0) types = [a.docType].concat(types);
+    var opts = types.map(function (type) {
       return '<option value="' + esc(type) + '"' + (a.docType === type ? ' selected' : '') + '>' + esc(type) + '</option>';
     }).join('');
     return inspectorHeading(assetLabel(a, a.reportDate), a.name) +
@@ -3980,6 +3996,7 @@ function aliasKeyOf(rawName, docType) {
     window.__S = S;
   // 给自动化测试用的只读钩子：验证"新建页面+文书类型"是否真的进入了候选
   window.__docPages = docPages;
+window.__activeTypes = activeTypes;
   window.__candidatesFor = candidatesFor;
   window.__targetIds = targetIds;
   window.__photoSharpness = photoSharpness;
