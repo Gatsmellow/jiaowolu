@@ -3203,13 +3203,13 @@ function aliasKeyOf(rawName, docType) {
 
     /* ---------------- 一句话质控任务：AI 提案，本地校验，人工确认 ---------------- */
     var pendingTaskPlan = null;
-    var pendingTaskImage = '';
+    var pendingTaskImages = [];      // 一句话任务的附件：一页一张图
     var pendingTaskImageName = '';
     var taskDialog = $('#task-dialog');
 
     function resetTaskDialog() {
       pendingTaskPlan = null;
-      pendingTaskImage = '';
+      pendingTaskImages = [];
       pendingTaskImageName = '';
       $('#task-preview').innerHTML = '';
       $('#btn-task-apply').disabled = true;
@@ -3225,12 +3225,17 @@ function aliasKeyOf(rawName, docType) {
       box.hidden = true;
     }
 
-    function setTaskImage(dataUrl, name) {
-      pendingTaskImage = dataUrl;
+    function setTaskImages(list, name) {
+      pendingTaskImages = Array.isArray(list) ? list.filter(Boolean) : [];
       pendingTaskImageName = name || '粘贴的截图';
       var box = $('#task-attach');
-      box.innerHTML = '<img class="task-attach-thumb" alt="" src="' + dataUrl + '">' +
-        '<span class="task-attach-meta">' + esc(pendingTaskImageName) + '</span>' +
+      if (!pendingTaskImages.length) { clearTaskAttachment(); return; }
+      var thumbs = pendingTaskImages.slice(0, 3).map(function (src) {
+        return '<img class="task-attach-thumb" alt="" src="' + src + '">';
+      }).join('');
+      box.innerHTML = thumbs +
+        '<span class="task-attach-meta">' + esc(pendingTaskImageName) +
+        (pendingTaskImages.length > 3 ? '（共 ' + pendingTaskImages.length + ' 页）' : '') + '</span>' +
         '<button type="button" class="link" id="btn-task-attach-clear">移除</button>';
       box.hidden = false;
     }
@@ -3244,59 +3249,28 @@ function aliasKeyOf(rawName, docType) {
       });
     }
 
-    /* 把多页竖着拼成一张图：一句话任务只调一次模型，给多页就得多图合一。 */
-    var TASK_PDF_PAGES = 3;
-    function stackPages(shots) {
-      return Promise.all(shots.map(function (s) {
-        return new Promise(function (resolve, reject) {
-          var img = new Image();
-          img.onload = function () { resolve({ img: img, w: img.naturalWidth, h: img.naturalHeight }); };
-          img.onerror = function () { reject(new Error('页面图片解码失败')); };
-          img.src = s.dataUrl;
-        });
-      })).then(function (loaded) {
-        var pad = 12;
-        var gap = 14;
-        var width = Math.max.apply(null, loaded.map(function (x) { return x.w; }));
-        var height = loaded.reduce(function (sum, x) { return sum + x.h; }, 0) + gap * (loaded.length - 1) + pad * 2;
-        var scale = Math.min(1, 4000 / height);      // 太高就等比缩，避免个别模型拒超大图
-        var canvas = document.createElement('canvas');
-        canvas.width = Math.round((width + pad * 2) * scale);
-        canvas.height = Math.round(height * scale);
-        var ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.scale(scale, scale);
-        var y = pad;
-        loaded.forEach(function (x) {
-          ctx.drawImage(x.img, pad, y, x.w, x.h);
-          y += x.h + gap;
-        });
-        return canvas.toDataURL('image/jpeg', 0.82);
-      });
-    }
-
+    /* 一句话任务的附件：PDF 逐页转图，每页单独问一次模型，不再拼成一张。 */
+    var TASK_PDF_PAGES = 8;
     async function attachTaskFile(file) {
       if (!file) return;
       try {
         if (/^image\//.test(file.type)) {
-          setTaskImage(await readAsDataUrl(file), file.name);
+          setTaskImages([await readAsDataUrl(file)], file.name);
           return;
         }
         if (/pdf/i.test(file.type) || /\.pdf$/i.test(file.name)) {
           if (!window.PdfTools) throw new Error('当前页面没有加载 PDF 模块');
           var pdf = await window.PdfTools.openPdf(file);
-          // 一句话任务只需要看清"这是什么单据、大概有哪些项目"，
-          // 所以把前几页竖向拼成一张图一起给模型，而不是只看第 1 页。
           var totalPages = pdf.numPages;
           var want = Math.min(totalPages, TASK_PDF_PAGES);
-          var shots = [];
+          var images = [];
           for (var i = 1; i <= want; i++) {
-            shots.push(await window.PdfTools.renderPage(pdf, i, { dpi: 120, maxEdge: 1300 }));
+            var shot = await window.PdfTools.renderPage(pdf, i, { dpi: 130, maxEdge: 1400 });
+            images.push(shot.dataUrl);
           }
           await pdf.destroy();
-          var stitched = await stackPages(shots);
-          setTaskImage(stitched, file.name + (totalPages > want ? '（前 ' + want + ' 页）' : '（' + want + ' 页）'));
+          setTaskImages(images, file.name + '（' + want + ' 页' + (totalPages > want ? '，只取了前 ' + want + ' 页' : '') + '）');
+          if (totalPages > want) toast('这份 PDF 有 ' + totalPages + ' 页，只取前 ' + want + ' 页用来推断任务。', 'err');
           return;
         }
         toast('只支持图片或 PDF。', 'err');
@@ -3323,7 +3297,7 @@ function aliasKeyOf(rawName, docType) {
     $('#btn-task-generate').addEventListener('click', async function () {
       var button = this;
       var requirement = $('#task-requirement').value.trim();
-      if (!pendingTaskImage && requirement.length < 2) {
+      if (!pendingTaskImages.length && requirement.length < 2) {
         $('#task-preview').innerHTML = '<p class="task-error">请先写一句要求，或者上传 / 粘贴一张单据。</p>';
         return;
       }
@@ -3331,12 +3305,13 @@ function aliasKeyOf(rawName, docType) {
       button.textContent = '正在生成…';
       $('#btn-task-apply').disabled = true;
       pendingTaskPlan = null;
+      var pages = pendingTaskImages.length;
       $('#task-preview').innerHTML = '<p class="muted">模型正在把' +
-        (pendingTaskImage ? '这张单据和你的要求' : '这句要求') +
+        (pages ? (pages > 1 ? '这 ' + pages + ' 页材料和你的要求' : '这张单据和你的要求') : '这句要求') +
         '转换成页面与必填配置，请稍候。</p>';
       try {
         pendingTaskPlan = await window.TaskAssistant.propose(
-          requirement, window.Library, window.Model, { image: pendingTaskImage });
+          requirement, window.Library, window.Model, { images: pendingTaskImages });
         renderTaskPlan(pendingTaskPlan);
       } catch (error) {
         pendingTaskPlan = null;
@@ -3565,7 +3540,7 @@ function aliasKeyOf(rawName, docType) {
 
     $('#task-attach').addEventListener('click', function (e) {
       if (e.target.id === 'btn-task-attach-clear') {
-        pendingTaskImage = '';
+        pendingTaskImages = [];
         pendingTaskImageName = '';
         clearTaskAttachment();
       }

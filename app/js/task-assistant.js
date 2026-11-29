@@ -260,26 +260,102 @@
     return { ids: plan.pageIds.slice(), add: required, drop: drop };
   }
 
+  /* 多页材料：每页单独问一次，再把结果合起来。
+   * 单页失败（空白页、糊到读不出）只记一条警告，不影响其他页。 */
+  function mergePlans(plans) {
+    var pageIds = [];
+    var required = [];
+    var newPages = [];
+    var newIndicators = [];
+    var warnings = [];
+    var unmatched = [];
+    var summary = '';
+    var pageSeen = {};
+    var reqSeen = {};
+    var nameSeen = {};
+    var indSeen = {};
+    var noteSeen = {};
+    var unmatchedSeen = {};
+
+    plans.forEach(function (plan) {
+      plan.pageIds.forEach(function (id) {
+        if (!pageSeen[id]) { pageSeen[id] = 1; pageIds.push(id); }
+      });
+      plan.requiredIndicatorIds.forEach(function (id) {
+        if (!reqSeen[id]) { reqSeen[id] = 1; required.push(id); }
+      });
+      plan.newPages.forEach(function (p) {
+        var key = String(p.name || '').toLowerCase().replace(/\s+/g, '');
+        if (nameSeen[key]) return;
+        nameSeen[key] = 1;
+        newPages.push(p);
+      });
+      plan.newIndicators.forEach(function (n) {
+        var key = String(n.name || '').toLowerCase().replace(/\s+/g, '');
+        if (indSeen[key]) return;
+        indSeen[key] = 1;
+        newIndicators.push(n);
+      });
+      (plan.warnings || []).forEach(function (w) {
+        if (!noteSeen[w]) { noteSeen[w] = 1; warnings.push(w); }
+      });
+      (plan.unmatched || []).forEach(function (u) {
+        var key = String(u.text || '');
+        if (!key || unmatchedSeen[key]) return;
+        unmatchedSeen[key] = 1;
+        unmatched.push(u);
+      });
+      if (!summary && plan.summary) summary = plan.summary;
+    });
+
+    return {
+      pageIds: pageIds,
+      requiredIndicatorIds: required,
+      newPages: newPages,
+      newIndicators: newIndicators,
+      summary: summary,
+      unmatched: unmatched,
+      warnings: warnings
+    };
+  }
+
   async function propose(requirement, Library, Model, options) {
     var opt = options || {};
-    var image = opt.image || '';
+    var images = Array.isArray(opt.images) ? opt.images.filter(Boolean) : [];
+    if (!images.length && opt.image) images = [opt.image];
     var text = String(requirement || '').trim();
-    if (!image && (text.length < 2 || text.length > 500)) {
+    if (!images.length && (text.length < 2 || text.length > 500)) {
       throw new Error('任务要求请填写 2～500 个字符，或附上一张单据照片。');
     }
-    if (image && text.length > 500) throw new Error('任务要求请控制在 500 个字符以内。');
-    if (!image && text.length === 0) text = '';
+    if (images.length && text.length > 500) throw new Error('任务要求请控制在 500 个字符以内。');
     if (!Model) throw new Error('当前模型客户端不可用。');
-    var prompt = buildPrompt(text || '（没有文字要求，请只根据这张单据判断）', Library, !!image);
-    var response;
-    if (image) {
-      if (typeof Model.vision !== 'function') throw new Error('当前模型客户端还不支持读图。');
-      response = await Model.vision(image, prompt, { maxTokens: 3000, json: true });
-    } else {
+
+    if (!images.length) {
       if (typeof Model.text !== 'function') throw new Error('当前模型客户端还不支持文本任务配置。');
-      response = await Model.text(prompt, { maxTokens: 3000, json: true });
+      var prompt = buildPrompt(text, Library, false);
+      var response = await Model.text(prompt, { maxTokens: 3000, json: true });
+      return sanitizePlan(parseJson(response.text), Library);
     }
-    return sanitizePlan(parseJson(response.text), Library);
+
+    if (typeof Model.vision !== 'function') throw new Error('当前模型客户端还不支持读图。');
+    var plans = [];
+    var failures = [];
+    for (var i = 0; i < images.length; i++) {
+      var head = images.length > 1
+        ? '这是同一份材料的第 ' + (i + 1) + ' / ' + images.length + ' 页。只判断这一页，不要替别的页做主。\n'
+        : '';
+      var p = buildPrompt((text || '（没有文字要求，请只根据这些单据判断）'), Library, true);
+      try {
+        var r = await Model.vision(images[i], head + p, { maxTokens: 3000, json: true });
+        plans.push(sanitizePlan(parseJson(r.text), Library));
+      } catch (e) {
+        failures.push('第 ' + (i + 1) + ' 页没读出可用的配置：' + (e.message || e));
+      }
+    }
+    if (!plans.length) throw new Error('这几页都没能给出可用的配置。' + failures.join('；'));
+    var merged = mergePlans(plans);
+    if (failures.length) merged.warnings = merged.warnings.concat(failures);
+    return merged;
   }
 
   var api = {

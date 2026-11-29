@@ -96,7 +96,7 @@ async function main() {
     await cdp.send('Page.reload', { ignoreCache: true });
     await sleep(3500);
 
-    console.log('[1/3] 传 3 页 PDF');
+    console.log('[1/5] 传 3 页 PDF');
     await cdp.eval(DROP_PDF);
     for (let i = 0; i < 40; i++) {
       const n = await cdp.eval('window.__S ? window.__S.assets.length : 0');
@@ -105,7 +105,7 @@ async function main() {
     }
     await sleep(800);
 
-    console.log('[2/3] 检查资产与卡片');
+    console.log('[2/5] 检查资产与卡片');
     const info = await cdp.eval(`(function () {
       var cards = Array.prototype.map.call(document.querySelectorAll('#asset-strip .asset'), function (el) {
         var img = el.querySelector('img');
@@ -133,7 +133,7 @@ async function main() {
     want(d.cards.every((c) => /^\d+x\d+$/.test(c.natural) && !/^0x/.test(c.natural)), '每张卡片都要有图：' + JSON.stringify(d.cards));
     want(/3\s*页/.test(d.summary), '报告摘要应写 3 页，实际「' + d.summary + '」');
 
-    console.log('[4/5] 一句话任务里传 3 页 PDF');
+    console.log('[3/5] 一句话任务里传 3 页 PDF');
     await cdp.eval(`(function(){
       document.getElementById('btn-rules').click();
       document.getElementById('btn-task-ai').click();
@@ -150,11 +150,12 @@ async function main() {
         input.files = dt.files;
         input.dispatchEvent(new Event('change', { bubbles: true }));
         for (var i = 0; i < 40; i++) {
-          var img = document.querySelector('#task-attach .task-attach-thumb');
-          if (img && img.naturalWidth) {
+          var imgs = document.querySelectorAll('#task-attach .task-attach-thumb');
+          if (imgs.length) {
             return JSON.stringify({
               meta: (document.querySelector('#task-attach .task-attach-meta') || {}).textContent || '',
-              w: img.naturalWidth, h: img.naturalHeight
+              thumbs: imgs.length,
+              w: imgs[0].naturalWidth, h: imgs[0].naturalHeight
             });
           }
           await new Promise(function (r) { setTimeout(r, 300); });
@@ -166,9 +167,50 @@ async function main() {
     if (attached && attached !== 'timeout') {
       const at = JSON.parse(attached);
       want(/3 页/.test(at.meta), '附件名应标出读了 3 页，实际「' + at.meta + '」');
-      want(at.h / at.w > 2, '拼起来的图应明显高于单页，实际 ' + at.w + 'x' + at.h);
+      want(at.thumbs === 3, '应有 3 张缩略图（每页一张），实际 ' + at.thumbs);
     } else {
       problems.push('附件没能挂上（' + attached + '）');
+    }
+
+    console.log('[4/5] 上传报告时逐页判类型（mock 模型）');
+    await cdp.eval(`(function(){
+      document.querySelector('#task-dialog [data-close-task]') && document.querySelector('#task-dialog [data-close-task]').click();
+      window.__cls = 0;
+      window.Model.vision = async function (img, prompt) {
+        if (String(prompt).indexOf('doc_type') !== -1) {
+          var types = ['血常规', '生化', '出凝血'];
+          var t = types[window.__cls % 3];
+          window.__cls++;
+          return { text: JSON.stringify({ doc_type: t, title: t + '报告单', confidence: 0.9 }), usage: {}, ms: 1 };
+        }
+        var i = window.__cls;
+        return { text: JSON.stringify({ report_date: '2026-11-20', items: [] }), usage: {}, ms: 1, __i: i };
+      };
+      return 'mocked';
+    })()`);
+    await cdp.eval(`(function(){ document.getElementById('btn-run').click(); return 'run'; })()`);
+    for (let i = 0; i < 60; i++) {
+      const done = await cdp.eval(`(function(){
+        return window.__S.assets.every(function (a) { return a.status === 'done' || a.status === 'error'; });
+      })()`);
+      if (done) break;
+      await sleep(500);
+    }
+    const kinds = await cdp.eval(`(function(){
+      return JSON.stringify({
+        calls: window.__cls,
+        types: window.__S.assets.map(function (a) { return a.docType || ''; }),
+        pages: window.__S.assets.map(function (a) { return a.pageNo; }),
+        status: window.__S.assets.map(function (a) { return a.status; })
+      });
+    })()`);
+    console.log('   ' + kinds);
+    {
+      const k = JSON.parse(kinds);
+      want(k.status.every((s) => s === 'done'), '三页都应识别完成，实际 ' + JSON.stringify(k.status));
+      want(k.types.length === 3 && k.types.every(Boolean), '每页都要有自己的文书类型，实际 ' + JSON.stringify(k.types));
+      want(new Set(k.types).size === 3, '三页应各自判一次类型（不同），实际 ' + JSON.stringify(k.types));
+      want(k.calls >= 3, '判类型至少调用 3 次，实际 ' + k.calls);
     }
 
     console.log('[5/5] 页面异常检查');
