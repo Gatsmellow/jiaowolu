@@ -1748,9 +1748,9 @@ function aliasKeyOf(rawName, docType) {
     var res = null;
     if (ids.length) {
       var prompt = buildPrompt(ids, asset.pageText, cls.type);
-      // 先给 2400 的额度；如果被截断或写空，换 6000 再来一次。
-      // 实测"内容多的页"（病理、出院记录）会卡在这条线上，跟图片清不清楚无关。
-      var budgets = [2400, 6000];
+      // 额度阶梯：先用小的省 token，被截断了再往上加，最后一档顶到服务端上限。
+      // 实测"内容多的页"（病理、出院记录）会卡在前面几档，跟图片清不清楚无关。
+      var budgets = [2400, 6000, 8192];
       for (var bi = 0; bi < budgets.length; bi++) {
         try {
           res = await window.Model.vision(asset.dataUrl, prompt, { maxTokens: budgets[bi] });

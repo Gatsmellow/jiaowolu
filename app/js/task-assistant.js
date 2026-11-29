@@ -96,8 +96,9 @@
       '2. 只有"必须、必填、缺了要打回"才放进 requiredIndicatorIds 或 required:true；"有就录、可选、有结果就整理"一律不放。',
       '3. 新建是兜底：目录里已有同名或同义的页面/指标时必须直接用已有的，不要另建一个。',
       '4. 新页面必须给 docType，取值只能是：' + docTypes(Library).join('、') + '。缺文书类型的页面无法参与识别，会被丢掉。',
+      '4b. 目录里没有这一类页面时（比如尿常规、粪便常规、血脂、糖化血红蛋白、血型），属于化验的类别就新建一个页面，docType 选最接近的那个（尿液检验/粪便检验/生化…）；不要因为"目录里没有"就把它丢进 unmatched。',
       '5. 新指标名照抄用户或单据上的叫法，不要自造缩写；type 只能是 num（数值）、text（文本）、date（日期）；拿不准单位/参考范围就留空。',
-      '6. 数量上限：newPages 最多 3 个，newIndicators 最多 20 个；超出说明要求过宽，把多余部分放进 unmatched。',
+      '6. 数量上限：newPages 最多 8 个，newIndicators 最多 60 个；超出说明要求过宽，把多余部分放进 unmatched。',
       '7. 不得为诊断、病情判断、治疗建议、预后、用药、风险预测新建任何页面或指标，这类要求一律放进 unmatched。',
       '8. 拿不准的也放进 unmatched，不要猜。',
       '9. summary 不超过 60 个字，只概括"整理哪几页、哪几项必填"，不要逐条复述用户的要求——输出额度要留给页面和指标本身。',
@@ -153,7 +154,7 @@
     var pageAlias = {};        // 新页面名 → 已有页面 id（同名时）
     var pageNameSeen = {};
     (Array.isArray(raw.newPages) ? raw.newPages : []).forEach(function (p) {
-      if (newPages.length >= 3) return;
+      if (newPages.length >= 8) return;
       var name = String((p && p.name) || '').trim().slice(0, 20);
       if (!name) return;
       var key = name.toLowerCase().replace(/\s+/g, '');
@@ -181,7 +182,7 @@
     var newIndicators = [];
     var indSeen = {};
     (Array.isArray(raw.newIndicators) ? raw.newIndicators : []).forEach(function (n) {
-      if (newIndicators.length >= 20) return;
+      if (newIndicators.length >= 60) return;
       var name = String((n && n.name) || '').trim().slice(0, 40);
       if (!name) return;
       var key = name.toLowerCase().replace(/\s+/g, '');
@@ -324,22 +325,27 @@
     };
   }
 
-  // 有的材料（比如一整页需求清单）要生成的配置很长，一次额度不够会被截断；
-  // 这里按阶梯放大重试，和报告识别那边保持同一套思路。
-  var BUDGETS = [4000, 8000, 12000];
+  /* 关于"额度"：服务端对 max_tokens 有上限（这个模型是 8192），没法真的关掉。
+   * 而且把额度直接拉满反而更容易翻车——模型会把额度耗在思考里，正文为空。
+   * 实测的做法是：从 4096 起，被截断/写空就往上加一档，每档再重试一次
+   * （同样的输入两次结果可能不同，空正文多半是随机性，不是真的写不下）。 */
+  var BUDGETS = [4096, 6144, 8192];
+  var RETRY_SAME = 1;
   var RETRYABLE = { truncated: 1, badjson: 1, empty: 1 };
 
-  async function callModel(fn, payload, prompt, opt, label) {
+  async function callModel(fn, payload, prompt) {
     var lastErr = null;
     for (var i = 0; i < BUDGETS.length; i++) {
-      try {
-        return await fn(payload, prompt, {
-          maxTokens: BUDGETS[i],
-          json: true
-        });
-      } catch (e) {
-        lastErr = e;
-        if (!e || !RETRYABLE[e.code]) break;
+      for (var k = 0; k <= RETRY_SAME; k++) {
+        try {
+          return await fn(payload, prompt, { maxTokens: BUDGETS[i], json: true });
+        } catch (e) {
+          lastErr = e;
+          // 服务端不接受这个额度（400）：降档再试
+          if (e && e.status === 400) break;
+          if (!(e && RETRYABLE[e.code])) throw e;   // 鉴权、网络之类，别浪费时间
+          if (k === RETRY_SAME) break;              // 同一档试过两次了，往上加
+        }
       }
     }
     throw lastErr;
@@ -381,7 +387,25 @@
         }, images[i], head + p);
         plans.push(sanitizePlan(parseJson(r.text), Library));
       } catch (e) {
-        failures.push('第 ' + (i + 1) + ' 页没读出可用的配置：' + (e.message || e));
+        // 兜底：有的材料会把额度全耗在思考上，正文一句不剩。
+        // 这时退成"只选页面"的简化要求再问一次，至少让人能用。
+        var rescue = null;
+        try {
+          var simple = (head + p) + '\n\n【简化模式】只输出 pageIds；requiredIndicatorIds 可以为空；' +
+            'newPages、newIndicators 一律输出空数组；summary 一句话。';
+          var r2 = await Model.vision(images[i], simple, { maxTokens: 2048, json: true });
+          rescue = sanitizePlan(parseJson(r2.text), Library);
+        } catch (e2) {
+          rescue = null;
+        }
+        if (rescue) {
+          rescue.warnings = (rescue.warnings || []).concat(
+            '第 ' + (i + 1) + ' 页按简化模式生成（只选了页面，必填和新建没有读出来）。'
+          );
+          plans.push(rescue);
+        } else {
+          failures.push('第 ' + (i + 1) + ' 页没读出可用的配置：' + (e.message || e));
+        }
       }
     }
     if (!plans.length) throw new Error('这几页都没能给出可用的配置。' + failures.join('；'));

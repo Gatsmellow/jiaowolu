@@ -111,7 +111,7 @@ const many = Assistant.sanitizePlan({
   newPages: [1, 2, 3, 4, 5].map(i => ({ name: '第' + i + '页', docType: '生化' })),
   newIndicators: Array.from({ length: 25 }, (_, i) => ({ name: '自定义项目' + i, page: '第1页', type: 'num' }))
 }, Library);
-assert.ok(many.newPages.length <= 3);
-assert.ok(many.newIndicators.length <= 20);
+assert.ok(many.newPages.length <= 8);
+assert.ok(many.newIndicators.length <= 60);
 
 console.log('task-assistant: 10 组离线断言通过');

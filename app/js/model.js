@@ -134,7 +134,9 @@
 
     if (!resp.ok) {
       usage.failures++;
-      throw new Error(humanError(resp.status, raw));
+      var he = new Error(humanError(resp.status, raw));
+      he.status = resp.status;   // 上层要区分"额度被服务端拒绝(400)"和别的错误
+      throw he;
     }
 
     var data;
