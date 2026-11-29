@@ -258,6 +258,42 @@ async function main() {
     want(after.group && after.group.reqIds.length === edited.reqs.length,
       '另存的页面组必填数量应与预览一致');
 
+    console.log('\n[6/6] 新建页面与指标（与"确认"用的同一个函数）');
+    const made = await cdp.eval(`
+      (function () {
+        var beforeInd = window.Library.indicators().length;
+        var beforePage = window.Library.pages().length;
+        var plan = {
+          pageIds: [], requiredIndicatorIds: [],
+          newPages: [{ name: '铁代谢（测试）', docType: '生化' }],
+          newIndicators: [
+            { name: '血清铁蛋白（测试）', unit: 'ng/mL', ref: '13-400', type: 'num', pageRef: '铁代谢（测试）', required: true }
+          ],
+          warnings: []
+        };
+        var built = window.__materializeTaskPlan(plan);
+        var page = window.Library.pages().find(function (x) { return x.name === '铁代谢（测试）'; });
+        return JSON.stringify({
+          beforeInd: beforeInd, afterInd: window.Library.indicators().length,
+          beforePage: beforePage, afterPage: window.Library.pages().length,
+          built: built, warnings: plan.warnings,
+          pageDocType: page && page.docType, pageIds: page && page.ids
+        });
+      })()
+    `);
+    console.log('   结果：' + made);
+    if (made) {
+      const m = JSON.parse(made);
+      want(m.afterInd === m.beforeInd + 1, '应新建 1 个指标');
+      want(m.afterPage === m.beforePage + 1, '应新建 1 个页面');
+      want(m.built.created.length === 1 && /^NX\d+$/.test(m.built.created[0].id), '新指标代号应形如 NX01');
+      want(m.built.newPageIds.length === 1, '应返回新建页面的 id');
+      want(m.built.requiredIndicatorIds.indexOf(m.built.created[0].id) >= 0, '标了必填的新指标应进入 requiredIndicatorIds');
+      want(m.pageDocType === '生化', '新页面应带上文书类型');
+      want(Array.isArray(m.pageIds) && m.pageIds.length === 1, '新页面应包含这个新指标');
+      want(m.warnings.length === 0, '这条不该有警告：' + JSON.stringify(m.warnings));
+    }
+
     const errors = await cdp.eval('window.__S ? "ok" : "no"');
     want(errors === 'ok', '页面状态应正常');
     if (cdp.errors.length) console.log('  页面异常：', cdp.errors.slice(0, 3));

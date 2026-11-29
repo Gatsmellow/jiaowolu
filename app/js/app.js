@@ -3307,9 +3307,65 @@ function aliasKeyOf(rawName, docType) {
       }
     });
 
+    /* 把模型提议的新页面/新指标真正建到本地指标库，再据此生成本批选择。
+     * 只新建库里确实没有的（sanitizePlan 已经做过同名/同义去重）。 */
+    function materializeTaskPlan(plan) {
+      var lib = window.Library;
+      var created = [];
+      var byRef = {};
+      var seq = 1;
+      plan.newIndicators.forEach(function (n) {
+        var id = '';
+        do { id = 'NX' + ('0' + seq++).slice(-2); } while (lib.byId(id));
+        try {
+          lib.addIndicator({ id: id, name: n.name, unit: n.unit, ref: n.ref, type: n.type, aliases: n.name, group: '自定义' });
+          created.push({ name: n.name, id: id, required: n.required, pageRef: n.pageRef });
+          (byRef[n.pageRef] = byRef[n.pageRef] || []).push(id);
+        } catch (e) {
+          plan.warnings.push('新建指标「' + n.name + '」失败：' + (e.message || e));
+        }
+      });
+
+      var newPageIds = [];
+      plan.newPages.forEach(function (p) {
+        var ids = byRef[p.name] || [];
+        if (!ids.length) { plan.warnings.push('新页面「' + p.name + '」没有分到指标，未创建'); return; }
+        try {
+          var page = lib.addPage({ name: p.name, docType: p.docType, ids: ids, kind: 'common' });
+          newPageIds.push(page.id);
+        } catch (e) {
+          plan.warnings.push('新建页面「' + p.name + '」失败：' + (e.message || e));
+        }
+      });
+
+      Object.keys(byRef).forEach(function (ref) {
+        if (plan.newPages.some(function (p) { return p.name === ref; })) return;
+        var page = lib.pageById(ref);
+        if (!page) return;
+        var ids = (page.ids || []).slice();
+        byRef[ref].forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
+        try {
+          lib.updatePage(ref, { name: page.name, ids: ids, docType: page.docType, kind: page.kind, on: page.on });
+        } catch (e) {
+          plan.warnings.push('把新指标挂到「' + page.name + '」失败：' + (e.message || e));
+        }
+      });
+
+      return {
+        pageIds: plan.pageIds.concat(newPageIds),
+        requiredIndicatorIds: plan.requiredIndicatorIds.concat(
+          created.filter(function (c) { return c.required; }).map(function (c) { return c.id; })
+        ),
+        created: created,
+        newPageIds: newPageIds
+      };
+    }
+    // 给自动化测试用：验证"新建页面/指标"真的写进了库
+    window.__materializeTaskPlan = materializeTaskPlan;
+
     $('#btn-task-apply').addEventListener('click', function () {
       if (!pendingTaskPlan) return;
-      if (!pendingTaskPlan.pageIds.length) {
+      if (!pendingTaskPlan.pageIds.length && !pendingTaskPlan.newPages.length) {
         toast('至少要保留一个页面。', 'err');
         return;
       }
@@ -3320,25 +3376,37 @@ function aliasKeyOf(rawName, docType) {
         $('#task-group-name').focus();
         return;
       }
-      selected = window.TaskAssistant.toSelection(pendingTaskPlan, window.Library);
+      var built = materializeTaskPlan(pendingTaskPlan);
+      if (!built.pageIds.length) {
+        toast('没有可用的页面，配置没有应用。', 'err');
+        return;
+      }
+      selected = window.TaskAssistant.toSelection(
+        { pageIds: built.pageIds, requiredIndicatorIds: built.requiredIndicatorIds },
+        window.Library
+      );
       saveSelected();
       var savedGroup = null;
       if (wantGroup) {
         try {
           savedGroup = window.Library.addGroup({
             name: groupName,
-            pageIds: pendingTaskPlan.pageIds.slice(),
-            reqIds: pendingTaskPlan.requiredIndicatorIds.slice()
+            pageIds: built.pageIds.slice(),
+            reqIds: selected.add.slice()
           });
         } catch (error) {
           toast('页面组没存上：' + (error.message || error), 'err');
         }
       }
+      var addedNote = '';
+      if (built.created.length || built.newPageIds.length) {
+        addedNote = ' 新建 ' + built.newPageIds.length + ' 个页面、' + built.created.length + ' 个指标（在指标库里可改）。';
+      }
       resetTaskDialog();
       taskDialog.close();
       renderAll();
       toast('已应用质控任务：' + selected.ids.length + ' 个页面、' + selected.add.length + ' 项必填。' +
-        (savedGroup ? ' 另存为页面组「' + savedGroup.name + '」。' : '') +
+        addedNote + (savedGroup ? ' 另存为页面组「' + savedGroup.name + '」。' : '') +
         '请核对后上传报告。', 'ok');
     });
 
@@ -3371,17 +3439,35 @@ function aliasKeyOf(rawName, docType) {
         return '<div class="tp-req-group"><b>' + esc(page.name) + '</b><div>' + items + '</div></div>';
       }).join('');
 
+      var newHtml = '';
+      if (plan.newPages.length || plan.newIndicators.length) {
+        var np = plan.newPages.map(function (p) {
+          return '<li>新建页面 <b>' + esc(p.name) + '</b><span class="muted">（' + esc(p.docType) + '）</span></li>';
+        }).join('');
+        var ni = plan.newIndicators.map(function (n) {
+          return '<li>新建指标 <b>' + esc(n.name) + '</b>' +
+            (n.unit ? '<span class="muted">（' + esc(n.unit) + (n.ref ? '，' + esc(n.ref) : '') + '）</span>' : '') +
+            '<span class="muted"> → ' + esc(n.pageRef) + '</span>' +
+            (n.required ? ' <em class="muted">必填</em>' : '') + '</li>';
+        }).join('');
+        newHtml = '<div class="task-new"><strong>将新建（库里没有的）</strong><ul>' + np + ni + '</ul>' +
+          '<p class="muted">确认后才会写进本地指标库；写错了可以在「指标与页面」里改或删。</p></div>';
+      }
+
       $('#task-preview').innerHTML = '<h3>配置预览 <span class="muted">可以直接改，改完再确认</span></h3>' +
         (plan.summary ? '<p>' + esc(plan.summary) + '</p>' : '') +
         '<p><strong>整理页面（' + plan.pageIds.length + ' / ' + pages.length + '）</strong></p>' +
         '<div class="tp-pages">' + pageHtml + '</div>' +
+        newHtml +
         '<p><strong>必填指标（' + plan.requiredIndicatorIds.length + '）</strong>' +
         '<span class="muted">只勾"缺了要打回"的；不勾表示只整理、缺失不标红</span></p>' +
         '<div class="tp-reqs">' + (reqHtml || '<p class="muted">还没有选中任何页面。</p>') + '</div>' +
         (notes.length ? '<div class="task-warnings"><strong>未自动落实</strong><ul>' + notes.map(function (note) {
           return '<li>' + esc(note) + '</li>';
         }).join('') + '</ul></div>' : '') +
-        '<p class="muted">确认后会替换当前本批规则，不会修改指标库，也不会自动开始识别。</p>';
+        '<p class="muted">确认后会替换当前本批规则' +
+        ((plan.newPages.length || plan.newIndicators.length) ? '，并把上面新建的页面与指标写进本地指标库' : '') +
+        '；不会自动开始识别。</p>';
       $('#btn-task-apply').disabled = false;
       $('#task-group-name').disabled = !$('#task-save-group').checked;
       if ($('#task-save-group').checked && !$('#task-group-name').value.trim()) {

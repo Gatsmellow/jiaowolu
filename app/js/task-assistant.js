@@ -12,9 +12,20 @@
 
   /* 可关联的文书类型：取指标库的定义，去掉"其他"——
    * 把自定义页面挂到"其他"上，等于任何没认出来的文书都往这一页抽，没有意义。 */
-  function docTypes() {
-    var all = (global.Library && global.Library.DOC_TYPES) || [];
-    return all.filter(function (type) { return type && type !== '其他'; });
+  /* 可用的文书类型。优先用指标库里声明的清单；
+   * 拿不到时从现有页面反推——否则单测里传进来的 Library 会被判成"没有类型"。 */
+  function docTypes(Library) {
+    var lib = Library || global.Library || {};
+    var all = lib.DOC_TYPES || [];
+    var list = all.filter(function (type) { return type && type !== '其他'; });
+    if (list.length) return list;
+    var pages = (typeof lib.pages === 'function') ? lib.pages() : [];
+    var seen = [];
+    pages.forEach(function (page) {
+      var type = page && page.docType;
+      if (type && type !== '其他' && seen.indexOf(type) === -1) seen.push(type);
+    });
+    return seen;
   }
 
   function strings(value) {
@@ -58,29 +69,34 @@
   function buildPrompt(requirement, Library, hasImage) {
     return [
       '你是医疗数据录入工具的“质控任务配置器”，不是医生，也不做医学判断。',
-      '把用户要求转换成"这一批要看哪些页面、哪些指标必须齐全"。只能使用下面目录里已有的 ID。',
+      '把用户要求转换成"这一批要看哪些页面、哪些指标必须齐全"。',
+      '优先使用下面目录里已有的页面和指标；只有当用户要求的项目在目录里确实找不到时，才新建。',
       '',
       '用户要求：' + requirement,
       '',
       hasImage ? [
         '随附一张单据的照片或截图。请先看它是什么单据（病案首页、血常规、生化、出凝血、病理、FISH、影像等），',
-        '再根据单据上出现的项目和用户的要求，选出页面与必填项。图片只是线索：同样只能用目录里的 ID，',
-        '看不清或判断不了的项目放进 unmatched，不要猜。'
+        '再根据单据上出现的项目和用户的要求，选出页面与必填项。图片只是线索：看不清或判断不了的项目放进 unmatched，不要猜。'
       ].join('') : '',
       '页面与指标目录（页面ID｜页面名｜文书类型｜该页指标）：',
       buildCatalog(Library),
       '',
       '只输出 JSON，不要 Markdown、不要解释：',
-      '{"pageIds":["页面ID"],"requiredIndicatorIds":["指标ID"],',
+      '{"pageIds":["已有页面ID"],"requiredIndicatorIds":["已有指标ID"],',
+      ' "newPages":[{"name":"新页面名","docType":"文书类型"}],',
+      ' "newIndicators":[{"name":"新指标名","unit":"单位","ref":"参考范围","type":"num","page":"页面ID或新页面名","required":false}],',
       ' "summary":"用一句中文概括这次要整理哪些页面、哪些必填",',
       ' "unmatched":[{"text":"无法落实的原始要求","reason":"为什么无法落实"}]}',
       '',
       '规则：',
-      '1. pageIds 至少一项；requiredIndicatorIds 必须属于已选页面，可以为空。',
-      '2. 只有"必须、必填、缺了要打回"才放进 requiredIndicatorIds；"有就录、可选、有结果就整理"一律不放。',
-      '3. 不得创造页面或指标；不得补充用户没有提出的医学要求。',
-      '4. 涉及诊断、病情判断、治疗建议、预后、用药、风险预测等超出录入质控的要求，放进 unmatched，不要回答。',
-      '5. 拿不准的也放进 unmatched，不要猜。'
+      '1. pageIds 与 newPages 至少有一项非空；requiredIndicatorIds 必须属于已选页面，可以为空。',
+      '2. 只有"必须、必填、缺了要打回"才放进 requiredIndicatorIds 或 required:true；"有就录、可选、有结果就整理"一律不放。',
+      '3. 新建是兜底：目录里已有同名或同义的页面/指标时必须直接用已有的，不要另建一个。',
+      '4. 新页面必须给 docType，取值只能是：' + docTypes(Library).join('、') + '。缺文书类型的页面无法参与识别，会被丢掉。',
+      '5. 新指标名照抄用户或单据上的叫法，不要自造缩写；type 只能是 num（数值）、text（文本）、date（日期）；拿不准单位/参考范围就留空。',
+      '6. 数量上限：newPages 最多 3 个，newIndicators 最多 20 个；超出说明要求过宽，把多余部分放进 unmatched。',
+      '7. 不得为诊断、病情判断、治疗建议、预后、用药、风险预测新建任何页面或指标，这类要求一律放进 unmatched。',
+      '8. 拿不准的也放进 unmatched，不要猜。'
     ].join('\n');
   }
 
@@ -97,7 +113,24 @@
     }
   }
 
-  /* 本地校验：不信任模型。返回 {pageIds, requiredIndicatorIds, summary, unmatched, warnings} */
+  /* 库里有没有同名/同义的指标（按名称和同义词精确比，不做模糊匹配）。 */
+  function findExistingIndicator(name, Library) {
+    var norm = (global.IndicatorLib && global.IndicatorLib.normalize)
+      ? global.IndicatorLib.normalize : function (s) { return String(s || '').trim().toLowerCase(); };
+    var target = norm(name);
+    var hit = null;
+    var list = (typeof Library.indicators === 'function') ? Library.indicators() : [];
+    list.forEach(function (ind) {
+      if (hit) return;
+      if (norm(ind.name) === target) { hit = ind; return; }
+      (ind.aliases || []).forEach(function (a) {
+        if (!hit && norm(a) === target) hit = ind;
+      });
+    });
+    return hit;
+  }
+
+  /* 本地校验：不信任模型。返回 {pageIds, requiredIndicatorIds, newPages, newIndicators, summary, unmatched, warnings} */
   function sanitizePlan(raw, Library) {
     if (!raw || typeof raw !== 'object') throw new Error('模型没有返回任务配置对象。');
 
@@ -109,7 +142,73 @@
       if (!ok) warnings.push('已忽略不存在的页面：' + id);
       return ok;
     });
-    if (!pages.length) throw new Error('模型没有选出有效页面，请改用页面组手动配置。');
+
+    // ---- 新建页面：必须给合法文书类型；同名已有则直接用已有的 ----
+    var newPages = [];
+    var pageAlias = {};        // 新页面名 → 已有页面 id（同名时）
+    var pageNameSeen = {};
+    (Array.isArray(raw.newPages) ? raw.newPages : []).forEach(function (p) {
+      if (newPages.length >= 3) return;
+      var name = String((p && p.name) || '').trim().slice(0, 20);
+      if (!name) return;
+      var key = name.toLowerCase().replace(/\s+/g, '');
+      if (pageNameSeen[key]) return;
+      var exists = null;
+      Library.pages().forEach(function (pg) {
+        if (!exists && String(pg.name).toLowerCase().replace(/\s+/g, '') === key) exists = pg;
+      });
+      if (exists) {
+        pageAlias[name] = exists.id;
+        warnings.push('页面「' + name + '」库里已有，直接用现有的');
+        pageNameSeen[key] = 1;
+        return;
+      }
+      var dt = String((p && p.docType) || '').trim();
+      if (docTypes(Library).indexOf(dt) === -1) {
+        warnings.push('新页面「' + name + '」没有可用的文书类型（' + (dt || '空') + '），已忽略——没有类型的页面模型不会去读');
+        return;
+      }
+      pageNameSeen[key] = 1;
+      newPages.push({ name: name, docType: dt });
+    });
+
+    // ---- 新建指标：同名/同义已有则复用；必须能挂到某个页面 ----
+    var newIndicators = [];
+    var indSeen = {};
+    (Array.isArray(raw.newIndicators) ? raw.newIndicators : []).forEach(function (n) {
+      if (newIndicators.length >= 20) return;
+      var name = String((n && n.name) || '').trim().slice(0, 40);
+      if (!name) return;
+      var key = name.toLowerCase().replace(/\s+/g, '');
+      if (indSeen[key]) return;
+      var dup = findExistingIndicator(name, Library);
+      if (dup) {
+        warnings.push('指标「' + name + '」库里已有（' + dup.id + '），直接用现有的');
+        return;
+      }
+      indSeen[key] = 1;
+      var type = ['num', 'text', 'date'].indexOf(String((n && n.type) || 'num')) !== -1 ? String(n.type) : 'num';
+      var pageRef = String((n && n.page) || '').trim();
+      var known = validPages.indexOf(pageRef) !== -1 || pageAlias[pageRef] ||
+        newPages.some(function (pg) { return pg.name === pageRef; });
+      if (!known) {
+        // 没指明或指了个不存在的地方：挂到这批的第一个页面，别丢
+        pageRef = pages[0] || (newPages[0] && newPages[0].name) || '';
+        if (pageRef) warnings.push('指标「' + name + '」没指定页面，已放到「' + pageRef + '」');
+      }
+      newIndicators.push({
+        name: name,
+        unit: String((n && n.unit) || '').trim().slice(0, 20),
+        ref: String((n && n.ref) || '').trim().slice(0, 40),
+        type: type,
+        required: !!(n && n.required),
+        pageRef: pageRef
+      });
+    });
+
+    if (!pages.length && !newPages.length) {
+      throw new Error('模型没有选出有效页面，请改用页面组手动配置。');
+    }
 
     var target = targetIdsOf(Library, pages);
     var required = strings(raw.requiredIndicatorIds).filter(function (id) {
@@ -134,6 +233,8 @@
     return {
       pageIds: pages,
       requiredIndicatorIds: required,
+      newPages: newPages,
+      newIndicators: newIndicators,
       summary: String(raw.summary || '').trim().slice(0, 200),
       unmatched: unmatched,
       warnings: warnings

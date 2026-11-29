@@ -19,6 +19,7 @@ const pages = [
 const Library = {
   pages: () => pages,
   groups: () => [{ id: 'g1', pageIds: ['course', 'cbc'], reqIds: ['NAME', 'HGB'] }],
+  indicators: () => indicators,
   pageById: id => pages.find(page => page.id === id) || null,
   byId: id => indicators.find(ind => ind.id === id) || null
 };
@@ -65,5 +66,52 @@ assert.match(prompt, /有就录/);
   });
   assert.deepEqual(result.pageIds, ['cbc', 'renal']);
   assert.deepEqual(result.requiredIndicatorIds, ['HGB', 'CREA']);
-  console.log('task-assistant: 6 组离线断言通过');
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+/* 7. 新建页面/指标：同名同义的必须回落到已有，不能重复建 */
+const dupPlan = Assistant.sanitizePlan({
+  pageIds: ['cbc'],
+  requiredIndicatorIds: ['HGB'],
+  newPages: [{ name: '血常规', docType: '血常规' }, { name: '铁代谢', docType: '生化' }],
+  newIndicators: [
+    { name: '血红蛋白', unit: 'g/L', page: 'cbc', required: false },
+    { name: '血清铁蛋白', unit: 'ng/mL', ref: '13-400', type: 'num', page: '铁代谢', required: true }
+  ]
+}, Library);
+assert.equal(dupPlan.newPages.length, 1);
+assert.equal(dupPlan.newPages[0].name, '铁代谢');
+assert.ok(dupPlan.warnings.some(w => /库里已有/.test(w)));
+assert.equal(dupPlan.newIndicators.length, 1);
+assert.equal(dupPlan.newIndicators[0].pageRef, '铁代谢');
+assert.equal(dupPlan.newIndicators[0].required, true);
+assert.ok(dupPlan.warnings.some(w => /库里已有/.test(w)));
+
+/* 8. 没有文书类型的新页面要丢弃并警告 */
+const badDoc = Assistant.sanitizePlan({
+  pageIds: ['cbc'], requiredIndicatorIds: [],
+  newPages: [{ name: '杂项', docType: '不存在的类型' }],
+  newIndicators: []
+}, Library);
+assert.equal(badDoc.newPages.length, 0);
+assert.ok(badDoc.warnings.some(w => /文书类型/.test(w)));
+
+/* 9. 只有新建、没有已有页面时也必须能通过校验 */
+const onlyNew = Assistant.sanitizePlan({
+  pageIds: [], requiredIndicatorIds: [],
+  newPages: [{ name: '铁代谢', docType: '生化' }],
+  newIndicators: [{ name: '血清铁蛋白', page: '铁代谢', type: 'num' }]
+}, Library);
+assert.equal(onlyNew.pageIds.length, 0);
+assert.equal(onlyNew.newPages.length, 1);
+assert.equal(onlyNew.newIndicators.length, 1);
+
+/* 10. 上限：新页面 ≤3、新指标 ≤20 */
+const many = Assistant.sanitizePlan({
+  pageIds: ['cbc'], requiredIndicatorIds: [],
+  newPages: [1, 2, 3, 4, 5].map(i => ({ name: '第' + i + '页', docType: '生化' })),
+  newIndicators: Array.from({ length: 25 }, (_, i) => ({ name: '自定义项目' + i, page: '第1页', type: 'num' }))
+}, Library);
+assert.ok(many.newPages.length <= 3);
+assert.ok(many.newIndicators.length <= 20);
+
+console.log('task-assistant: 10 组离线断言通过');
