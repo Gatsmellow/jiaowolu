@@ -620,7 +620,14 @@
 
   function addPage(raw) {
     var p = cleanPage(raw);
-    if (pageById(p.id)) p.id = p.id + '_' + Date.now().toString(36);
+    // 同一毫秒内连建几个页面时，cleanPage 生成的基础 id 会一样；
+    // 这里用 -2、-3 递增，保证唯一且 id 看起来干净（不要拼时间戳）。
+    var base = p.id;
+    var n = 1;
+    while (pageById(p.id)) {
+      n++;
+      p.id = base + '-' + n;
+    }
     state.pages.push(p);
     save();
     return p;

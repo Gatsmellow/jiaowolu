@@ -13,11 +13,12 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { basename } from 'node:path';
 
 const CHROME = process.env.JW_CHROME || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const PORT = 9377;
 const APP = process.env.JW_APP || 'http://127.0.0.1:8765/';
-const IMAGE = join(process.cwd(), 'app', 'test', 'samples', 'demo', 'A-02-cbc-20261105.jpg');
+const IMAGE = process.env.JW_TASK_IMG || join(process.cwd(), 'app', 'test', 'samples', 'demo', 'A-02-cbc-20261105.jpg');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class CDP {
@@ -129,7 +130,7 @@ async function main() {
         input.files = dt.files;
         input.dispatchEvent(new Event('change', { bubbles: true }));
         return 'dropped';
-      })(${JSON.stringify(b64)}, 'A-02-cbc-20261105.jpg')
+      })(${JSON.stringify(b64)}, ${JSON.stringify(basename(IMAGE))})
     `);
     for (let i = 0; i < 40; i++) {
       if (await cdp.eval(`!document.querySelector('#task-attach').hidden`)) break;
@@ -151,7 +152,8 @@ async function main() {
     console.log('[3/5] 生成配置（只有图，没有文字要求）');
     await cdp.eval(`document.querySelector('#btn-task-generate').click(); 'ok'`);
     let preview = null;
-    for (let i = 0; i < 240; i++) {
+    const t0 = Date.now();
+    for (let i = 0; i < 900; i++) {
       const state = await cdp.eval(`
         (function(){
           var p = document.querySelector('#task-preview');
@@ -171,6 +173,7 @@ async function main() {
       if (state.failed) { console.log('  模型报错：', state.text.slice(0, 200)); preview = state; break; }
       if (!state.busy && (state.applyEnabled || state.pages.length)) { preview = state; break; }
       await sleep(300);
+      if (Date.now() - t0 > 60000 && (i % 40 === 0)) console.log('    ...已等 ' + Math.round((Date.now()-t0)/1000) + ' 秒');
     }
     if (!preview || preview.failed) {
       console.log('  预览：', preview && preview.text);
@@ -248,15 +251,17 @@ async function main() {
 
     want(applied === 'clicked', '确认按钮应可点击');
     const sameSet = (a, b) => JSON.stringify(a.slice().sort()) === JSON.stringify(b.slice().sort());
-    want(after.selected && sameSet(after.selected.ids, edited.pages),
-      `应用后的页面应是人工改过的那份，期望 ${JSON.stringify(edited.pages)}，实际 ${JSON.stringify(after.selected && after.selected.ids)}`);
+    // 预览里勾的页面必须都在应用结果里；模型可能另外新建了页面（pm*），所以只要求包含、不要求相等
+    const appliedIds = (after.selected && after.selected.ids) || [];
+    want(edited.pages.every((id) => appliedIds.includes(id)),
+      `应用后的页面应包含人工勾过的那些，期望 ${JSON.stringify(edited.pages)}，实际 ${JSON.stringify(appliedIds)}`);
     const addSet = new Set((after.selected && after.selected.add) || []);
     want(edited.reqs.every((id) => addSet.has(id)),
       `人工勾的必填应出现在 add 里，期望包含 ${edited.reqs.join(',')}，实际 ${Array.from(addSet).join(',')}`);
-    want(after.group && sameSet(after.group.pageIds, edited.pages),
+    want(after.group && sameSet(after.group.pageIds, appliedIds),
       '另存的页面组应与应用后的页面一致');
-    want(after.group && after.group.reqIds.length === edited.reqs.length,
-      '另存的页面组必填数量应与预览一致');
+    want(after.group && after.group.reqIds.length === ((after.selected && after.selected.add) || []).length,
+      '另存的页面组必填数量应与应用后的必填一致');
 
     console.log('\n[6/6] 新建页面与指标（与"确认"用的同一个函数）');
     const made = await cdp.eval(`

@@ -10,6 +10,9 @@
 (function (global) {
   'use strict';
 
+  /* 用户能贴多长的要求：一整页清单也放得下，但不能无限长（模型上下文有限）。 */
+  var MAX_REQ = 2000;
+
   /* 可关联的文书类型：取指标库的定义，去掉"其他"——
    * 把自定义页面挂到"其他"上，等于任何没认出来的文书都往这一页抽，没有意义。 */
   /* 可用的文书类型。优先用指标库里声明的清单；
@@ -96,7 +99,9 @@
       '5. 新指标名照抄用户或单据上的叫法，不要自造缩写；type 只能是 num（数值）、text（文本）、date（日期）；拿不准单位/参考范围就留空。',
       '6. 数量上限：newPages 最多 3 个，newIndicators 最多 20 个；超出说明要求过宽，把多余部分放进 unmatched。',
       '7. 不得为诊断、病情判断、治疗建议、预后、用药、风险预测新建任何页面或指标，这类要求一律放进 unmatched。',
-      '8. 拿不准的也放进 unmatched，不要猜。'
+      '8. 拿不准的也放进 unmatched，不要猜。',
+      '9. summary 不超过 60 个字，只概括"整理哪几页、哪几项必填"，不要逐条复述用户的要求——输出额度要留给页面和指标本身。',
+      '10. 用户的要求可能很长（一整页清单）：宁可合并同类，也不要逐项展开成长篇；能放进已有页面的就别新建。'
     ].join('\n');
   }
 
@@ -319,21 +324,46 @@
     };
   }
 
+  // 有的材料（比如一整页需求清单）要生成的配置很长，一次额度不够会被截断；
+  // 这里按阶梯放大重试，和报告识别那边保持同一套思路。
+  var BUDGETS = [4000, 8000, 12000];
+  var RETRYABLE = { truncated: 1, badjson: 1, empty: 1 };
+
+  async function callModel(fn, payload, prompt, opt, label) {
+    var lastErr = null;
+    for (var i = 0; i < BUDGETS.length; i++) {
+      try {
+        return await fn(payload, prompt, {
+          maxTokens: BUDGETS[i],
+          json: true
+        });
+      } catch (e) {
+        lastErr = e;
+        if (!e || !RETRYABLE[e.code]) break;
+      }
+    }
+    throw lastErr;
+  }
+
   async function propose(requirement, Library, Model, options) {
     var opt = options || {};
     var images = Array.isArray(opt.images) ? opt.images.filter(Boolean) : [];
     if (!images.length && opt.image) images = [opt.image];
     var text = String(requirement || '').trim();
-    if (!images.length && (text.length < 2 || text.length > 500)) {
-      throw new Error('任务要求请填写 2～500 个字符，或附上一张单据照片。');
+    if (!images.length && (text.length < 2 || text.length > MAX_REQ)) {
+      throw new Error('任务要求请填写 2～' + MAX_REQ + ' 个字符，或附上一张单据照片。');
     }
-    if (images.length && text.length > 500) throw new Error('任务要求请控制在 500 个字符以内。');
+    if (images.length && text.length > MAX_REQ) {
+      throw new Error('任务要求请控制在 ' + MAX_REQ + ' 个字符以内。');
+    }
     if (!Model) throw new Error('当前模型客户端不可用。');
 
     if (!images.length) {
       if (typeof Model.text !== 'function') throw new Error('当前模型客户端还不支持文本任务配置。');
       var prompt = buildPrompt(text, Library, false);
-      var response = await Model.text(prompt, { maxTokens: 3000, json: true });
+      var response = await callModel(function (payload, p, o) {
+        return Model.text(p, o);
+      }, null, prompt);
       return sanitizePlan(parseJson(response.text), Library);
     }
 
@@ -346,7 +376,9 @@
         : '';
       var p = buildPrompt((text || '（没有文字要求，请只根据这些单据判断）'), Library, true);
       try {
-        var r = await Model.vision(images[i], head + p, { maxTokens: 3000, json: true });
+        var r = await callModel(function (img, pr, o) {
+          return Model.vision(img, pr, o);
+        }, images[i], head + p);
         plans.push(sanitizePlan(parseJson(r.text), Library));
       } catch (e) {
         failures.push('第 ' + (i + 1) + ' 页没读出可用的配置：' + (e.message || e));
