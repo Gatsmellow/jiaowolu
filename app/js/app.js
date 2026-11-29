@@ -762,36 +762,39 @@ function aliasKeyOf(rawName, docType) {
     // 另一条优先级：同一次就诊里，表格里的值优先于叙述里摘出来的值。
     // 出院记录正文常把当天的化验结果写一遍，那是"没有化验单时的备用来源"，
     // 不能跟真正的化验单并列去比——比出来必然是假冲突。
-    var byDate = {};
-    picked.forEach(function (o) {
-      var d = obsDate(o);
-      (byDate[d] = byDate[d] || []).push(o);
-    });
+    // 原报告优先（跨日期也算）：只要这一项在任何一份化验单里读到过，就只用化验单的值。
+    // 出院小结正文里常把化验结果抄一遍，而且一份小结里会写好几次就诊的数——
+    // 让正文参与取值，就会出现"原报告上有、却填了出院小结的数"。
+    var tabAll = picked.filter(function (o) { return o.src !== 'narrative'; });
+    var narrAll = picked.filter(function (o) { return o.src === 'narrative'; });
+    var effective = tabAll.length ? tabAll : narrAll;
+
+    // 冲突只在同一次就诊内、且都来自表格时判。不同日期走时间轴，不标红。
     var conflictList = null;
-    var effective = [];
-    Object.keys(byDate).forEach(function (d) {
-      var g = byDate[d];
-      var tab = g.filter(function (o) { return o.src !== 'narrative'; });
-      var use = tab.length ? tab : g;          // 有表格就用表格，没有才用叙述
-      effective = effective.concat(use);
-      if (!conflictList && tab.length > 1) {
-        var first = tab[0];
-        if (tab.some(function (o) { return !sameValue(o.value, first.value, isNum); })) conflictList = tab;
-      }
-    });
+    if (tabAll.length > 1) {
+      var byDate = {};
+      tabAll.forEach(function (o) {
+        var d = obsDate(o);
+        (byDate[d] = byDate[d] || []).push(o);
+      });
+      Object.keys(byDate).forEach(function (d) {
+        var g = byDate[d];
+        if (conflictList || g.length < 2) return;
+        var first = g[0];
+        if (g.some(function (o) { return !sameValue(o.value, first.value, isNum); })) conflictList = g;
+      });
+    }
 
     // 没有化验单、只有叙述时，同一份报告里可能提到同一项好几次（不同化疗周期）。
     // 这种情况不能静默挑一个：读对了也可能取错了那一次。用原始观测（未按报告去重）判断。
     var multiList = (function () {
-      var tableDates = {};
-      all.forEach(function (o) { if (o.src !== 'narrative') tableDates[obsDate(o)] = 1; });
+      if (tabAll.length) return null;   // 有原报告就不采用正文数字，多值问题自然不存在
       var groups = {};
       list.forEach(function (o) {
         if (o.src !== 'narrative') return;
         if (String(o.value == null ? '' : o.value).trim() === '') return;
         var d = obsDate(o);
         if (dateFilter && d !== dateFilter) return;
-        if (tableDates[d]) return;             // 那天有化验单，以表格为准，叙述里的多值不用管
         var k = (o.assetId || '-') + '|' + d;
         (groups[k] = groups[k] || []).push(o);
       });
@@ -1811,7 +1814,9 @@ function aliasKeyOf(rawName, docType) {
         unit: unit,
         ref: it.ref || '',
         date: data.report_date || '',
-        src: String(it.src || '').toLowerCase() === 'narrative' ? 'narrative' : 'table',
+        // 出处不用模型说了算：出院小结整篇都是叙述，里面的化验数字只能算"正文提及"。
+        // 否则模型把正文里的数字标成 table，就会盖过真正的化验单。
+        src: (cls.type === '出院小结' || String(it.src || '').toLowerCase() === 'narrative') ? 'narrative' : 'table',
         confidence: typeof it.confidence === 'number' ? it.confidence : null
       });
       added++;
