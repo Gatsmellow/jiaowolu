@@ -1,0 +1,8 @@
+交我录（JiaoWoLu）
+Copyright 2026 交我录项目组
+
+本项目以 Apache License 2.0 授权，全文见 LICENSE。
+
+本项目分发或依赖的第三方组件及其许可证见 THIRD-PARTY-NOTICES.md，
+其中 app/vendor/pdfjs/ 下的 PDF.js 及其字体、CMap 数据为 Apache License 2.0
+（原始许可证文件保留在对应目录中）。

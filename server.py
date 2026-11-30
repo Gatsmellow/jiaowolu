@@ -17,15 +17,46 @@
 
 import argparse
 import json
+import base64
+import io
+import json
 import os
 import socket
 import sys
+import tempfile
+import threading
 import time
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 STARTED = time.time()
 VERSION = "1.0"
+
+# 本地 OCR（可选）：装没装 rapidocr_onnxruntime 决定这个能力开不开。
+# 装了就用来在“发图给模型之前”把页眉里的身份信息遮掉。
+_OCR = None
+_OCR_ERROR = None
+_OCR_LOCK = threading.Lock()
+_OCR_RUN_LOCK = threading.Lock()
+_TMP_DIR = tempfile.mkdtemp(prefix="jw-ocr-")
+
+
+def ocr_engine():
+    """第一次调用时加载模型，之后复用。没装就记下原因，返回 None。"""
+    global _OCR, _OCR_ERROR
+    if _OCR is not None or _OCR_ERROR is not None:
+        return _OCR
+    with _OCR_LOCK:
+        if _OCR is not None or _OCR_ERROR is not None:
+            return _OCR
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            _OCR = RapidOCR()
+        except Exception as exc:  # 没装 / 装坏了
+            _OCR_ERROR = "%s: %s" % (type(exc).__name__, exc)
+            _OCR = None
+    return _OCR
+
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -58,13 +89,81 @@ class Handler(SimpleHTTPRequestHandler):
                 "version": VERSION,
                 "uptime": round(time.time() - STARTED, 1),
             }).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._json(200, body)
+            return
+        if path in ("/ocr/status", "/api/ocr/status"):
+            eng = ocr_engine()
+            self._json(200, json.dumps({
+                "ok": True,
+                "ready": eng is not None,
+                "engine": "rapidocr" if eng is not None else "",
+                "error": _OCR_ERROR or "",
+            }).encode("utf-8"))
             return
         super().do_GET()
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path in ("/ocr", "/api/ocr"):
+            self._handle_ocr()
+            return
+        self.send_error(404, "no such endpoint")
+
+    def _json(self, code, body):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_ocr(self):
+        """收一张 dataURL 图片，返回文字框。只在本机跑，不出网。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 16 * 1024 * 1024:
+            self._json(413, b'{"ok":false,"error":"bad size"}')
+            return
+        raw = self.rfile.read(length)
+        t0 = time.time()
+        eng = ocr_engine()
+        if eng is None:
+            self._json(501, json.dumps({
+                "ok": False,
+                "error": "no_ocr",
+                "detail": _OCR_ERROR or "",
+            }).encode("utf-8"))
+            return
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            data_url = payload.get("image") or ""
+            if "," in data_url:
+                data_url = data_url.split(",", 1)[1]
+            with open(os.path.join(_TMP_DIR, "ocr-in.jpg"), "wb") as fh:
+                fh.write(base64.b64decode(data_url))
+            with _OCR_RUN_LOCK:
+                res, _ = eng(os.path.join(_TMP_DIR, "ocr-in.jpg"))
+            boxes = []
+            for item in (res or []):
+                pts = [[int(p[0]), int(p[1])] for p in item[0]]
+                boxes.append({
+                    "text": item[1],
+                    "score": round(float(item[2]), 3),
+                    "box": pts,
+                })
+            self._json(200, json.dumps({
+                "ok": True,
+                "ms": int((time.time() - t0) * 1000),
+                "boxes": boxes,
+            }).encode("utf-8"))
+        except Exception as exc:
+            self._json(500, json.dumps({
+                "ok": False,
+                "error": "ocr_failed",
+                "detail": "%s: %s" % (type(exc).__name__, exc),
+            }).encode("utf-8"))
+
 
     def log_message(self, fmt, *args):
         # 只报 4xx/5xx，正常请求不刷屏

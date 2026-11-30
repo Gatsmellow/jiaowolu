@@ -2028,7 +2028,13 @@ function aliasKeyOf(rawName, docType) {
       '<button id="cfg-snap" class="btn">立即存档（Ctrl+S）</button>' +
       '<p class="note">按"日期 → 当天这些患者"存一份，同一天再存会覆盖。' +
       '做完质控忘了导出时，结果还留得住。</p>' +
-      '<div id="cfg-snaps" class="snap-list">读取中…</div></div>'
+      '<div id="cfg-snaps" class="snap-list">读取中…</div></div>' +
+      '<hr class="cfg-sep">' +
+      '<h3>边界</h3>' +
+      '<p class="note">本工具用于医疗数据的录入与形式质控（缺项、来源、跨次就诊对照），' +
+      '不提供诊断、治疗或用药建议，不作为医疗器械使用。参考区间只用于显示，不参与"是否异常"的判断。</p>' +
+      '<p class="note">点「开始识别」后，报告页图片会发送给上面配置的模型服务商；' +
+      '本机不中转、不保存副本。需要用最严格的方式处理时，请改用本地版并在上传前自行遮盖页眉。</p>'
     );
 
     $('#cfg-save').addEventListener('click', function () {

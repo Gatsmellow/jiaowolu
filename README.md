@@ -91,6 +91,11 @@
 - 不要把本工具的输出直接写入病历；它生成的是待核对的中间结果。
 - 第三方组件与许可证见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。
 
+## 许可证
+
+本项目以 **Apache License 2.0** 授权（见 [`LICENSE`](LICENSE)），版权与第三方组件说明见 [`NOTICE`](NOTICE)。
+你可以自由使用、修改、分发，包括商用；分发时请保留 `LICENSE`、`NOTICE` 与 `THIRD-PARTY-NOTICES.md`。
+
 ## 隐私与数据流（说准确）
 
 - **在线访问和 AI 识别都需要联网。** 本地双击 `start.bat` 只是把页面发给浏览器，不代表模型识别是离线的。
