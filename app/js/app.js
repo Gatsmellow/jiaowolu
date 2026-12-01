@@ -956,10 +956,13 @@ function aliasKeyOf(rawName, docType) {
       } else st = '<span class="asset-state">待识别</span>';
       if (a.lowRes) st = '<span class="asset-state err" title="长边 ' + Math.max(a.width, a.height) + ' 像素，太小，读不出小字">图太小</span>';
       else if (a.soft) st = '<span class="asset-state stale" title="这张图偏模糊（清晰度 ' + (a.sharp || 0) + '），小字容易读错，建议换清晰的原图">偏模糊</span>';
+      var maskedTag = a.masked
+        ? '<span class="asset-state masked" title="发送前已在本地把 ' + (a.maskHits || 0) + ' 行身份信息涂白">已打码</span>'
+        : '';
       return '<div class="report-item"><button type="button" class="asset' + (a.lowRes ? ' lowres' : '') +
         '" data-aid="' + esc(a.id) + '" title="' + esc(a.name) + '">' +
         '<img src="' + esc(a.dataUrl) + '" alt="" loading="lazy">' +
-        '<span class="asset-foot"><span>' + esc(label) + '</span>' + st + '</span></button>' +
+        '<span class="asset-foot"><span>' + esc(label) + '</span>' + maskedTag + st + '</span></button>' +
         (a.status === 'error' ? '<button type="button" class="link retry-report" data-retry="' + esc(a.id) +
           '"' + (S.running ? ' disabled' : '') + '>重试识别</button>' : '') + '</div>';
     }).join('');
@@ -1434,10 +1437,113 @@ function aliasKeyOf(rawName, docType) {
     }
   }
 
+  // ---- 本地遮盖：发图给模型之前，先把身份信息涂白 ----
+  // 用的是本机 OCR（Windows 自带，或慢一些的 RapidOCR），不联网。
+  var LOCAL_MASK_KEY = 'jiaowolu.localMask';
+  var localOcr = { ready: false, engine: '', tried: false };
+
+  function maskEnabled() {
+    var v = localStorage.getItem(LOCAL_MASK_KEY);
+    return v === null ? true : v === '1';
+  }
+  function setMaskEnabled(on) {
+    localStorage.setItem(LOCAL_MASK_KEY, on ? '1' : '0');
+  }
+
+  async function ocrProbe() {
+    try {
+      var r = await fetch('./ocr/status', { cache: 'no-store' });
+      if (!r.ok) throw new Error('no ocr');
+      var j = await r.json();
+      localOcr = { ready: !!j.ready, engine: j.engine || '', tried: true };
+    } catch (e) {
+      localOcr = { ready: false, engine: '', tried: true };
+    }
+    return localOcr;
+  }
+
+  async function ocrImage(dataUrl) {
+    var r = await fetch('./ocr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: dataUrl })
+    });
+    if (!r.ok) throw new Error('ocr ' + r.status);
+    var j = await r.json();
+    if (!j.ok) throw new Error(j.error || 'ocr failed');
+    return j.boxes || [];
+  }
+
+  // 把逐字的框按行合并——Windows OCR 对中文是"一字一个 word"
+  function groupLines(boxes) {
+    var rows = [];
+    boxes.slice().sort(function (a, b) { return a.y - b.y; }).forEach(function (b) {
+      var cy = b.y + b.h / 2;
+      var row = null;
+      for (var i = 0; i < rows.length; i++) {
+        if (Math.abs(rows[i].cy - cy) < Math.max(6, rows[i].h * 0.6)) { row = rows[i]; break; }
+      }
+      if (!row) { row = { cy: cy, h: b.h, boxes: [] }; rows.push(row); }
+      row.boxes.push(b);
+      row.h = Math.max(row.h, b.h);
+    });
+    rows.forEach(function (r) {
+      r.boxes.sort(function (a, b) { return a.x - b.x; });
+      r.text = r.boxes.map(function (b) { return b.text; }).join('');
+      r.x0 = Math.min.apply(null, r.boxes.map(function (b) { return b.x; }));
+      r.y0 = Math.min.apply(null, r.boxes.map(function (b) { return b.y; }));
+      r.x1 = Math.max.apply(null, r.boxes.map(function (b) { return b.x + b.w; }));
+      r.y1 = Math.max.apply(null, r.boxes.map(function (b) { return b.y + b.h; }));
+    });
+    return rows;
+  }
+
+  var MASK_LABELS = /姓名|性别|年龄|住院号|病案号|门诊号|身份证|电话|联系方式|住址|地址|床号|病人号|标本号|医保|就诊卡/;
+  var ID_LIKE = /\d{17}[\dXx]|1[3-9]\d{9}/;
+
+  function isSensitiveLine(text) {
+    if (MASK_LABELS.test(text)) return true;
+    return ID_LIKE.test(String(text).replace(/\s+/g, ''));
+  }
+
+  async function maskImage(img) {
+    if (!localOcr.tried) await ocrProbe();
+    if (!localOcr.ready) return { dataUrl: img.dataUrl, hits: 0 };
+    var boxes = await ocrImage(img.dataUrl);
+    var rows = groupLines(boxes).filter(function (r) { return isSensitiveLine(r.text); });
+    if (!rows.length) return { dataUrl: img.dataUrl, hits: 0 };
+    var canvas = document.createElement('canvas');
+    canvas.width = img.width;
+    canvas.height = img.height;
+    var c = canvas.getContext('2d');
+    var pic = await new Promise(function (resolve, reject) {
+      var im = new Image();
+      im.onload = function () { resolve(im); };
+      im.onerror = reject;
+      im.src = img.dataUrl;
+    });
+    c.drawImage(pic, 0, 0);
+    c.fillStyle = '#ffffff';
+    rows.forEach(function (r) {
+      c.fillRect(r.x0 - 5, r.y0 - 5, (r.x1 - r.x0) + 10, (r.y1 - r.y0) + 10);
+    });
+    return { dataUrl: canvas.toDataURL('image/jpeg', 0.85), hits: rows.length };
+  }
+
+  async function maskAsset(img) {
+    if (!maskEnabled()) return { dataUrl: img.dataUrl, hits: 0 };
+    try {
+      return await maskImage(img);
+    } catch (e) {
+      return { dataUrl: img.dataUrl, hits: 0, error: String(e && e.message || e) };
+    }
+  }
+
   async function ingestImage(file, fileIndex, pid) {
     var raw = await readAsDataUrl(file);
     var small = await downscale(raw, MAX_IMAGE_EDGE);
     var edge = Math.max(small.width, small.height);
+    var masked = await maskAsset(small);
     return {
       id: uid('asset'),
       patientId: pid,
@@ -1445,9 +1551,11 @@ function aliasKeyOf(rawName, docType) {
       name: file.name,
       fileIndex: fileIndex,
       pageNo: 1,
-      dataUrl: small.dataUrl,
+      dataUrl: masked.dataUrl,
       width: small.width,
       height: small.height,
+      masked: masked.hits > 0,
+      maskHits: masked.hits || 0,
       lowRes: edge < MIN_EDGE,
       soft: (small.sharp || 0) < SOFT_MIN,
       sharp: small.sharp || 0,
@@ -1481,6 +1589,7 @@ function aliasKeyOf(rawName, docType) {
           imageType: 'image/jpeg',
           quality: JPEG_QUALITY
         });
+        var maskedPdf = await maskAsset({ dataUrl: img.dataUrl, width: img.width, height: img.height });
         pages.push({
           id: uid('asset'),
           patientId: pid,
@@ -1488,9 +1597,11 @@ function aliasKeyOf(rawName, docType) {
           name: file.name,
           fileIndex: fileIndex,
           pageNo: i,
-          dataUrl: img.dataUrl,
+          dataUrl: maskedPdf.dataUrl,
           width: img.width,
           height: img.height,
+          masked: maskedPdf.hits > 0,
+          maskHits: maskedPdf.hits || 0,
           pageText: texts[i] || '',
           status: 'pending',
           error: ''
@@ -2030,6 +2141,15 @@ function aliasKeyOf(rawName, docType) {
       '做完质控忘了导出时，结果还留得住。</p>' +
       '<div id="cfg-snaps" class="snap-list">读取中…</div></div>' +
       '<hr class="cfg-sep">' +
+      '<h3>本地遮盖</h3>' +
+      '<div class="field"><label class="inline-check"><input type="checkbox" id="cfg-mask"' +
+      (maskEnabled() ? ' checked' : '') + '> 识别前先在本机把身份信息涂白</label>' +
+      '<p class="note">用本机 OCR 找出"姓名 / 住院号 / 身份证 / 电话 / 地址"这些行，在图上涂白之后再发给模型。' +
+      '图片不会因此被上传到别处，OCR 只在这台电脑上跑。' +
+      '当前引擎：' + (localOcr.ready
+        ? esc(localOcr.engine === 'windows' ? 'Windows 自带 OCR' : 'RapidOCR（较慢）')
+        : '不可用（在线版没有本地服务，或本机没装 OCR）') + '。</p></div>' +
+      '<hr class="cfg-sep">' +
       '<h3>边界</h3>' +
       '<p class="note">本工具用于医疗数据的录入与形式质控（缺项、来源、跨次就诊对照），' +
       '不提供诊断、治疗或用药建议，不作为医疗器械使用。参考区间只用于显示，不参与"是否异常"的判断。</p>' +
@@ -2051,9 +2171,16 @@ function aliasKeyOf(rawName, docType) {
       toast('已保存', 'ok');
     });
 
+    var maskBox = $('#cfg-mask');
+    if (maskBox) {
+      maskBox.addEventListener('change', function () {
+        setMaskEnabled(this.checked);
+        toast(this.checked ? '以后识别前会先在本机涂掉身份信息' : '已关闭本地遮盖，图片会原样发给模型服务', this.checked ? 'ok' : 'err');
+      });
+    }
+
     // 存储与存档
-    var days = retentionDays();
-    var sizeText = '计算中…';
+    var days = retentionDays();    var sizeText = '计算中…';
     var sizeEl = $('#cfg-size');
     if (navigator.storage && navigator.storage.estimate) {
       navigator.storage.estimate().then(function (info) {
@@ -3991,6 +4118,11 @@ function aliasKeyOf(rawName, docType) {
     renderAll();
     startHeartbeat();
     keepAwake();
+    ocrProbe().then(function (st) {
+      // 探测完更新一次设置里的引擎文案；不在设置里也无需重绘
+      var el = document.getElementById('cfg-mask');
+      if (el && el.parentElement) el.parentElement.setAttribute('data-ocr', st.ready ? st.engine : 'none');
+    });
 
     if (saved && S.assets.length) {
       var n = S.assets.length;

@@ -1076,3 +1076,22 @@ table.mini-grid { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .snap-act .link{font-size:12px}
 .alias-near{color:#5b6472;font-size:12px;white-space:nowrap}
 .alias-grid .alias-sel{max-width:220px}
+
+/* 本地遮盖（发送前涂白身份信息） */
+.asset-state.masked {
+  background: #eef4ff;
+  color: #1f4fa3;
+  border: 1px solid #c8d9f5;
+}
+.inline-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.inline-check input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--blue);
+}

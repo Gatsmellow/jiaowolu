@@ -122,6 +122,10 @@ async function main() {
 
     ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(ev.data);
+      // 有未导出的患者时，刷新会弹 beforeunload 确认框；无头浏览器会被它卡住
+      if (msg.method === 'Page.javascriptDialogOpening') {
+        cdp.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+      }
       if (msg.method === 'Runtime.exceptionThrown') {
         console.log('[页面异常]', msg.params.exceptionDetails?.exception?.description || msg.params.exceptionDetails?.text);
       }
@@ -141,6 +145,7 @@ async function main() {
     await cdp.eval(`
       localStorage.setItem('jiaowolu.apiKey', ${JSON.stringify(key)});
       localStorage.setItem('jiaowolu.modelConfig', JSON.stringify({base:'https://api.deepseek.com', model:'deepseek-flash'}));
+      localStorage.setItem('jiaowolu.localMask', '0');   // 这条链路测识别，不测打码；打码见 probe-mask
       'ok'
     `);
     await cdp.send('Page.reload');
